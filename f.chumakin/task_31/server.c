@@ -10,6 +10,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #define SOCKET_PATH "./socket"
@@ -57,7 +58,7 @@ static int write_all(const unsigned char *buffer, size_t length)
     return 0;
 }
 
-static void accept_client(struct pollfd *fds)
+static void accept_client(struct pollfd *fds, struct timespec *connected_at)
 {
     int client = accept(fds[0].fd, NULL, NULL);
     int slot;
@@ -83,6 +84,11 @@ static void accept_client(struct pollfd *fds)
         close(client);
         return;
     }
+    if (clock_gettime(CLOCK_MONOTONIC, &connected_at[slot]) == -1) {
+        perror("clock_gettime");
+        close(client);
+        return;
+    }
 
     fds[slot].fd = client;
     fds[slot].events = POLLIN;
@@ -95,6 +101,7 @@ int main(void)
     struct sockaddr_un address = {0};
     struct sigaction action = {0};
     struct pollfd fds[MAX_CLIENTS + 1];
+    struct timespec connected_at[MAX_CLIENTS + 1];
     unsigned char buffer[4096];
     int status = EXIT_SUCCESS;
 
@@ -154,10 +161,11 @@ int main(void)
             break;
         }
         if (fds[0].revents & POLLIN) {
-            accept_client(fds);
+            accept_client(fds, connected_at);
         }
 
         for (int i = 1; i <= MAX_CLIENTS && !stopping; ++i) {
+            struct timespec disconnected_at;
             ssize_t length;
 
             if (fds[i].fd == -1 ||
@@ -183,7 +191,17 @@ int main(void)
             if (length == -1) {
                 perror("read client");
             }
-            fprintf(stderr, "Client disconnected: fd=%d\n", fds[i].fd);
+            if (clock_gettime(CLOCK_MONOTONIC, &disconnected_at) == -1) {
+                perror("clock_gettime");
+                fprintf(stderr, "Client disconnected: fd=%d\n", fds[i].fd);
+            } else {
+                double elapsed =
+                    (double)(disconnected_at.tv_sec - connected_at[i].tv_sec) +
+                    (disconnected_at.tv_nsec - connected_at[i].tv_nsec) / 1e9;
+
+                fprintf(stderr, "Client disconnected: fd=%d, duration=%.3f s\n",
+                        fds[i].fd, elapsed);
+            }
             close(fds[i].fd);
             fds[i].fd = -1;
         }
