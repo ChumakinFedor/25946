@@ -32,6 +32,51 @@ static int write_all(int fd, const char *buffer, size_t length)
     return 0;
 }
 
+static int print_report(int fd, const char *mode)
+{
+    char report[128];
+    size_t used = 0;
+    char *time_line;
+    char *end;
+    int printed;
+
+    while (used < sizeof(report) - 1) {
+        ssize_t length = read(fd, report + used, sizeof(report) - 1 - used);
+
+        if (length == -1 && errno == EINTR) {
+            continue;
+        }
+        if (length == -1) {
+            perror("read report");
+            return -1;
+        }
+        if (length == 0) {
+            break;
+        }
+        used += (size_t)length;
+    }
+    report[used] = '\0';
+    time_line = strchr(report, '\n');
+    end = time_line ? strchr(time_line + 1, '\n') : NULL;
+    if (!end || end[1] != '\0') {
+        fprintf(stderr, "Incomplete report from server\n");
+        return -1;
+    }
+    *time_line++ = '\0';
+    *end = '\0';
+
+    if (strcmp(mode, "count") == 0) {
+        printed = puts(report);
+    } else {
+        printed = printf("Conversion time: %s ns\n", time_line);
+    }
+    if (printed < 0 || fflush(stdout) == EOF) {
+        perror("stdout");
+        return -1;
+    }
+    return 0;
+}
+
 int main(int argc, char *argv[])
 {
     const char *messages[] = {
@@ -39,14 +84,16 @@ int main(int argc, char *argv[])
         "this is a test message",
         "asynchronous io is awesome"
     };
-    const char *name = argc == 2 ? argv[1] : "Client";
+    const char *name = argc >= 2 ? argv[1] : "Client";
+    const char *mode = argc >= 3 ? argv[2] : NULL;
     struct sockaddr_un address = {0};
     struct sigaction action = {0};
     int socket_fd;
     int status = EXIT_SUCCESS;
 
-    if (argc > 2) {
-        fprintf(stderr, "Usage: %s [name]\n", argv[0]);
+    if (argc > 3 || (mode && strcmp(mode, "count") != 0 &&
+                     strcmp(mode, "time") != 0)) {
+        fprintf(stderr, "Usage: %s [name [count|time]]\n", argv[0]);
         return EXIT_FAILURE;
     }
     action.sa_handler = SIG_IGN;
@@ -88,6 +135,15 @@ int main(int argc, char *argv[])
             perror("write");
             status = EXIT_FAILURE;
             break;
+        }
+    }
+
+    if (status == EXIT_SUCCESS && mode) {
+        if (shutdown(socket_fd, SHUT_WR) == -1) {
+            perror("shutdown");
+            status = EXIT_FAILURE;
+        } else if (print_report(socket_fd, mode) == -1) {
+            status = EXIT_FAILURE;
         }
     }
 

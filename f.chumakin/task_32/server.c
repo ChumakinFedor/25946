@@ -4,6 +4,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,12 +16,16 @@
 
 #define SOCKET_PATH "./socket"
 #define MAX_CLIENTS 16
+#define MESSAGE_COUNT 3
 
 struct client {
     int fd;
     int pending;
     struct aiocb request;
     unsigned char byte;
+    size_t message_index;
+    uintmax_t converted[MESSAGE_COUNT];
+    uintmax_t conversion_ns;
 };
 
 static volatile sig_atomic_t stopping = 0;
@@ -45,6 +50,63 @@ static int arm_read(struct client *client)
     }
     client->pending = 1;
     return 0;
+}
+
+static int convert_byte(struct client *client)
+{
+    struct timespec start;
+    struct timespec end;
+    unsigned char original = client->byte;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &start) == -1) {
+        return -1;
+    }
+    client->byte = (unsigned char)toupper(original);
+    if (clock_gettime(CLOCK_MONOTONIC, &end) == -1) {
+        return -1;
+    }
+    client->conversion_ns += (uintmax_t)(
+        (intmax_t)(end.tv_sec - start.tv_sec) * 1000000000 +
+        end.tv_nsec - start.tv_nsec);
+
+    if (client->message_index < MESSAGE_COUNT) {
+        if (original == '\n') {
+            ++client->message_index;
+        } else if (original != client->byte) {
+            ++client->converted[client->message_index];
+        }
+    }
+    return 0;
+}
+
+static void send_report(const struct client *client)
+{
+    char report[128];
+    int length = snprintf(report, sizeof(report),
+                          "%" PRIuMAX ", %" PRIuMAX ", %" PRIuMAX "\n"
+                          "%" PRIuMAX "\n",
+                          client->converted[0], client->converted[1],
+                          client->converted[2], client->conversion_ns);
+
+    if (length < 0 || (size_t)length >= sizeof(report)) {
+        fprintf(stderr, "Could not format client report\n");
+        return;
+    }
+    for (size_t sent = 0; sent < (size_t)length && !stopping;) {
+        ssize_t written = write(client->fd, report + sent, (size_t)length - sent);
+
+        if (written == -1 && errno == EINTR) {
+            continue;
+        }
+        if (written <= 0) {
+            if (written == -1 && errno != EPIPE && errno != ECONNRESET &&
+                errno != ENOTCONN) {
+                perror("write report");
+            }
+            return;
+        }
+        sent += (size_t)written;
+    }
 }
 
 static void close_client(struct client *client)
@@ -96,8 +158,7 @@ static int accept_client(int listener, struct client *clients)
         close(fd);
         return 0;
     }
-    clients[slot].fd = fd;
-    clients[slot].pending = 0;
+    clients[slot] = (struct client){.fd = fd};
     fprintf(stderr, "Client connected: slot=%d fd=%d\n", slot, fd);
     return 0;
 }
@@ -185,13 +246,19 @@ int main(void)
                 if (error != 0 || length <= 0) {
                     if (error != 0) {
                         fprintf(stderr, "aio read: %s\n", strerror(error));
+                    } else if (length == 0) {
+                        send_report(client);
                     }
                     fprintf(stderr, "Client disconnected: slot=%d\n", i);
                     close_client(client);
                     continue;
                 }
 
-                client->byte = (unsigned char)toupper(client->byte);
+                if (convert_byte(client) == -1) {
+                    perror("clock_gettime");
+                    status = EXIT_FAILURE;
+                    goto cleanup;
+                }
                 do {
                     length = write(STDOUT_FILENO, &client->byte, 1);
                 } while (length == -1 && errno == EINTR && !stopping);
